@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f7a8c">
+<title>Meteo Crema</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
+<style>
+:root{--ink:#1d2b36;--bg:#eef2f4;--panel:#fff;--teal:#1f7a8c;--warm:#e07a1f;--mute:#64788a}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);display:grid;grid-template-columns:minmax(0,1fr) 380px;height:100vh}
+#map{height:100%}aside{overflow:auto;padding:16px;background:var(--panel);border-left:1px solid #d5dde3}
+h1{font-size:22px;margin:0 0 2px}small,.mute{color:var(--mute)}
+.big{font-size:52px;font-weight:600;line-height:1}.row{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0}.row div{min-width:100px}
+.aqi{display:inline-block;padding:2px 10px;border-radius:12px;color:#fff;font-weight:600}
+input[type=range]{width:100%}canvas{margin-top:8px}.err{color:#b3261e;font-size:13px}
+.wind{font-size:20px;color:#1d2b36;text-shadow:0 0 3px #fff;text-align:center}
+button{font:inherit;padding:6px 10px;border-radius:8px;border:1px solid #c5d0d8;background:#fff}
+@media(max-width:800px){body{grid-template-columns:1fr;grid-template-rows:50vh auto;height:auto}aside{border-left:0}}
+</style></head><body>
+<div id="map"></div>
+<aside>
+<h1>Crema (CR)</h1><small id="ora">Caricamento…</small>
+<div class="row"><div><div class="big" id="t">–</div><small>temperatura °C</small></div>
+<div><b id="w">–</b> km/h <span id="d"></span><br><small>vento</small></div>
+<div><b id="c">–</b> %<br><small>nuvolosità</small></div>
+<div><b id="p">–</b> mm<br><small>pioggia/ora</small></div></div>
+<div class="row"><div><span class="aqi" id="aqi">–</span><br><small>indice aria (EAQI)</small></div>
+<div>PM10 <b id="pm10">–</b><br>PM2.5 <b id="pm25">–</b></div><div>NO₂ <b id="no2">–</b><br>O₃ <b id="o3">–</b></div></div>
+<small>Ora della previsione (mappa e valori)</small>
+<input type="range" id="slider" min="0" max="0" value="0">
+<canvas id="chart" height="190"></canvas>
+<div style="margin-top:10px"><b>Centraline ARPA (µg/m³)</b><div id="arpa" class="mute">Caricamento…</div></div>
+<div style="margin-top:10px"><button id="play">▶ Anima radar (ultime 2 ore)</button> <small id="radarT"></small></div>
+<p class="mute" id="fonti"></p><p class="err" id="errori"></p>
+<small class="mute">Dati: Open-Meteo (CC BY 4.0), MET Norway, ARPA Lombardia, <a href="https://www.rainviewer.com">RainViewer</a>, NASA GIBS, © OpenStreetMap. Uso personale e non commerciale.</small>
+</aside>
+<script>
+const LAT=45.3617,LON=9.6865,CREMA=[LAT,LON],errori=[];
+const J=async u=>{const r=await fetch(u);if(!r.ok)throw new Error(r.status+' '+u.split('?')[0].split('/')[2]);return r.json()};
+const Q=o=>new URLSearchParams(o).toString();
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const med=a=>{a=a.slice().sort((x,y)=>x-y);const m=a.length>>1;return a.length%2?a[m]:(a[m-1]+a[m])/2};
+const NAMES=['t','wind','dir','cloud','precip'];
+
+// ---------- Fonti ----------
+async function openMeteo(){
+  const models=['icon_seamless','ecmwf_ifs025','gfs_seamless'];
+  const d=await J('https://api.open-meteo.com/v1/forecast?'+Q({latitude:LAT,longitude:LON,timezone:'UTC',forecast_days:7,wind_speed_unit:'kmh',models:models.join(','),hourly:'temperature_2m,wind_speed_10m,wind_direction_10m,cloud_cover,precipitation'}));
+  const h=d.hourly,out={};
+  for(const m of models){const rows={};
+    h.time.forEach((t,i)=>{const v=['temperature_2m','wind_speed_10m','wind_direction_10m','cloud_cover','precipitation'].map(k=>(h[k+'_'+m]||[])[i]);
+      if(v[0]!=null)rows[t]=Object.fromEntries(NAMES.map((n,j)=>[n,v[j]]))});
+    out['Open-Meteo '+m]=rows}
+  return out}
+async function metNorway(){
+  const d=await J('https://api.met.no/weatherapi/locationforecast/2.0/compact?lat='+LAT+'&lon='+LON),rows={};
+  for(const e of d.properties.timeseries){const x=e.data.instant.details;
+    rows[e.time.slice(0,13)+':00']={t:x.air_temperature,wind:x.wind_speed*3.6,dir:x.wind_from_direction,cloud:x.cloud_area_fraction,precip:e.data.next_1_hours?.details?.precipitation_amount}}
+  return {'MET Norway':rows}}
+async function aria(){
+  const d=await J('https://air-quality-api.open-meteo.com/v1/air-quality?'+Q({latitude:LAT,longitude:LON,timezone:'UTC',forecast_days:5,hourly:'pm10,pm2_5,nitrogen_dioxide,ozone,european_aqi'}));
+  const h=d.hourly,o={};h.time.forEach((t,i)=>o[t]={pm10:h.pm10[i],pm25:h.pm2_5[i],no2:h.nitrogen_dioxide[i],o3:h.ozone[i],aqi:h.european_aqi[i]});return o}
+async function griglia(){
+  const pts=[];for(const dy of[-2,-1,0,1,2])for(const dx of[-2,-1,0,1,2])pts.push([+(LAT+dy*.15).toFixed(4),+(LON+dx*.22).toFixed(4)]);
+  let d=await J('https://api.open-meteo.com/v1/forecast?'+Q({latitude:pts.map(p=>p[0]).join(','),longitude:pts.map(p=>p[1]).join(','),timezone:'UTC',forecast_days:3,wind_speed_unit:'kmh',hourly:'temperature_2m,cloud_cover,wind_speed_10m,wind_direction_10m'}));
+  if(!Array.isArray(d))d=[d];
+  return d.map((x,i)=>({lat:pts[i][0],lon:pts[i][1],time:x.hourly.time,cloud:x.hourly.cloud_cover,wind:x.hourly.wind_speed_10m,dir:x.hourly.wind_direction_10m,t:x.hourly.temperature_2m}))}
+async function arpa(){
+  const U='https://www.dati.lombardia.it/resource/';
+  const st=await J(U+'ib47-atvt.json?'+Q({'$where':"provincia='CR'",'$limit':500}));
+  const T=[['PM10','pm10'],['PM2.5','pm25'],['Biossido di Azoto','no2'],['Ozono','o3']],sens={};
+  for(const r of st){if(r.datastop)continue;const nome=(r.nometiposensore||r.tipologia||'').toLowerCase();
+    const f=T.find(([n])=>nome.includes(n.toLowerCase()));if(f&&r.idsensore)sens[r.idsensore]=[f[1],r]}
+  const ids=Object.keys(sens);if(!ids.length)return[];
+  const da=new Date(Date.now()-48*3600e3).toISOString().slice(0,13)+':00:00';
+  const dati=await J(U+'nicp-bhqi.json?'+Q({'$where':`idsensore in(${ids.map(i=>`'${i}'`).join(',')}) AND data > '${da}'`,'$order':'data DESC','$limit':5000}));
+  const seen=new Set(),out={};
+  for(const d of dati){const i=d.idsensore,v=parseFloat(d.valore);
+    if(seen.has(i)||!sens[i]||isNaN(v)||v<=-999||(d.stato&&d.stato!=='VA'))continue;seen.add(i);
+    const[c,r]=sens[i];const s=out[r.idstazione]||(out[r.idstazione]={nome:r.nomestazione,comune:r.comune,lat:parseFloat(r.lat),lon:parseFloat(r.lng),ora:d.data});s[c]=v}
+  return Object.values(out).filter(s=>!isNaN(s.lat))}
+const safe=async(p,nome)=>{try{return await p}catch(e){errori.push(nome+': '+e.message);return null}};
+
+// ---------- Mappa ----------
+const map=L.map('map').setView(CREMA,10);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+L.marker(CREMA).addTo(map).bindTooltip('Crema');
+const layer=L.layerGroup().addTo(map),arpaLayer=L.layerGroup().addTo(map),radarGroup=L.layerGroup();
+const day=new Date(Date.now()-864e5).toISOString().slice(0,10);
+const sat=L.tileLayer(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/MODIS_Terra_CorrectedReflectance_TrueColor/default/${day}/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg`,{maxNativeZoom:9,opacity:.8,attribution:'NASA GIBS'});
+const ctl=L.control.layers(null,{'Satellite di ieri (nuvole reali)':sat,'Nuvolosità e vento previsti':layer,'Centraline ARPA (misure reali)':arpaLayer},{collapsed:true}).addTo(map);
+
+let F=[],G=[],chart;
+const aqiCol=v=>v==null?'#999':v<=20?'#2e9e5b':v<=40?'#8bbf3a':v<=60?'#e6b800':v<=80?'#e07a1f':v<=100?'#c0392b':'#7b1f4b';
+const $=id=>document.getElementById(id);
+const set=(id,v,dec=0)=>$(id).textContent=v==null?'–':(+v).toFixed(dec);
+function show(i){
+  const r=F[i];if(!r)return;
+  $('ora').textContent=new Date(r.time+'Z').toLocaleString('it-IT',{weekday:'long',day:'numeric',month:'long',hour:'2-digit',minute:'2-digit'})+' · mediana di '+r.fonti.length+' modelli';
+  set('t',r.t,1);set('w',r.wind);set('c',r.cloud);set('p',r.precip,1);set('pm10',r.pm10);set('pm25',r.pm25);set('no2',r.no2);set('o3',r.o3);
+  $('d').textContent=r.dir!=null?'da '+Math.round(r.dir)+'°':'';
+  const a=$('aqi');a.textContent=r.aqi==null?'n.d.':Math.round(r.aqi);a.style.background=aqiCol(r.aqi);
+  layer.clearLayers();
+  for(const p of G){const k=p.time.indexOf(r.time);if(k<0)continue;
+    L.circle([p.lat,p.lon],{radius:8500,stroke:false,fillColor:'#7f8c99',fillOpacity:p.cloud[k]/100*.75}).bindTooltip(`${p.cloud[k]}% nuvole · ${p.t[k]}°C · ${p.wind[k]} km/h`).addTo(layer);
+    L.marker([p.lat,p.lon],{icon:L.divIcon({className:'',html:`<div class="wind" style="transform:rotate(${p.dir[k]+180}deg)">↑</div>`,iconSize:[20,20]})}).addTo(layer)}
+  if(chart){chart.data.datasets[3].data=F.map((_,j)=>j==i?r.t:null);chart.update('none')}
+}
+
+// ---------- Avvio ----------
+async function init(){
+  const[om,mn,aq,gr]=await Promise.all([safe(openMeteo(),'Open-Meteo'),safe(metNorway(),'MET Norway (non sempre raggiungibile dal browser)'),safe(aria(),'Qualità aria'),safe(griglia(),'Griglia mappa')]);
+  const fonti={...(om||{}),...(mn||{})};
+  const ore=[...new Set(Object.values(fonti).flatMap(r=>Object.keys(r)))].sort();
+  const now=new Date().toISOString().slice(0,13)+':00';
+  F=ore.filter(t=>t>=now).map(t=>{
+    const row={time:t,fonti:Object.keys(fonti).filter(n=>fonti[n][t])};
+    for(const k of NAMES){const v=Object.values(fonti).map(r=>r[t]?.[k]).filter(x=>x!=null);if(v.length)row[k]=Math.round(med(v)*10)/10}
+    return Object.assign(row,(aq||{})[t]||{})}).filter(r=>r.t!=null);
+  G=gr||[];
+  $('fonti').textContent='Fonti: '+Object.keys(fonti).join(', ');
+  const s=$('slider');s.max=Math.max(F.length-1,0);s.oninput=()=>show(+s.value);
+  const labels=F.map(r=>new Date(r.time+'Z').toLocaleString('it-IT',{weekday:'short',hour:'2-digit'}));
+  chart=new Chart('chart',{type:'line',data:{labels,datasets:[
+    {label:'Temp °C',data:F.map(r=>r.t),borderColor:'#e07a1f',pointRadius:0,yAxisID:'y'},
+    {label:'Vento km/h',data:F.map(r=>r.wind),borderColor:'#1f7a8c',pointRadius:0,yAxisID:'y'},
+    {label:'Nuvole %',data:F.map(r=>r.cloud),borderColor:'#7f8c99',pointRadius:0,yAxisID:'y1'},
+    {label:'Ora scelta',data:[],borderColor:'#1d2b36',pointRadius:5,showLine:false,yAxisID:'y'}]},
+    options:{interaction:{mode:'index',intersect:false},scales:{y1:{position:'right',min:0,max:100,grid:{drawOnChartArea:false}},x:{ticks:{maxTicksLimit:7}}}}});
+  show(0);
+  $('errori').textContent=errori.join(' | ');
+}
+async function initArpa(){
+  const el=$('arpa');
+  try{const st=await arpa(),f=v=>v==null?'–':Math.round(v);
+    st.sort((x,y)=>(y.comune=='Crema')-(x.comune=='Crema')||(y.comune=='Cremona')-(x.comune=='Cremona'));
+    el.innerHTML=st.length?'':'Nessun dato disponibile.';
+    for(const s of st){const txt=`${esc(s.nome)} (${esc(s.comune)}): PM10 ${f(s.pm10)} · PM2.5 ${f(s.pm25)} · NO₂ ${f(s.no2)} · O₃ ${f(s.o3)}`;
+      L.circleMarker([s.lat,s.lon],{radius:7,color:'#1d2b36',fillColor:'#1f7a8c',fillOpacity:.9}).bindPopup(txt+'<br><small>'+new Date(s.ora+'Z').toLocaleString('it-IT')+'</small>').addTo(arpaLayer);
+      el.innerHTML+=`<div>${txt}</div>`}
+  }catch(e){el.textContent='ARPA non disponibile ('+e.message+')'}}
+async function initRadar(){
+  try{const j=await J('https://api.rainviewer.com/public/weather-maps.json'),fr=j.radar.past;
+    const lay=fr.map(x=>L.tileLayer(`${j.host}${x.path}/256/{z}/{x}/{y}/2/1_1.png`,{maxNativeZoom:7,opacity:.75,attribution:'Radar: <a href="https://www.rainviewer.com">RainViewer</a>'}));
+    ctl.addOverlay(radarGroup,'Radar precipitazioni (ultime 2 ore)');
+    let i=lay.length-1,timer=null;
+    const draw=()=>{radarGroup.clearLayers();radarGroup.addLayer(lay[i]);$('radarT').textContent=new Date(fr[i].time*1000).toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'})};
+    draw();
+    $('play').onclick=e=>{if(timer){clearInterval(timer);timer=null;e.target.textContent='▶ Anima radar (ultime 2 ore)';return}
+      map.addLayer(radarGroup);e.target.textContent='⏸ Pausa';timer=setInterval(()=>{i=(i+1)%lay.length;draw()},700)};
+  }catch(e){$('radarT').textContent='Radar non disponibile'}}
+init().catch(e=>$('errori').textContent='Errore: '+e.message);
+initArpa();initRadar();
+</script></body></html>
